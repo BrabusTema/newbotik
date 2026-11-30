@@ -1,0 +1,278 @@
+import asyncio
+import logging
+import os
+from collections import deque
+from dotenv import load_dotenv
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup,
+    InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+)
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+
+# ===== ЗАГРУЗКА .ENV =====
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID"))
+
+if not BOT_TOKEN or not ADMIN_ID:
+    raise ValueError("Укажи BOT_TOKEN и ADMIN_ID в .env файле!")
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+# ===== ХРАНИЛИЩА =====
+users = {}          # user_id -> {"gender": str, "age": int}
+waiting = []        # очередь ожидающих
+pairs = {}          # user_id -> partner_id
+chat_history = {}   # (min_id, max_id) -> deque of str
+banned = set()      # забаненные user_id
+
+# ===== СОСТОЯНИЯ =====
+class Reg(StatesGroup):
+    gender = State()
+    age = State()
+
+# ===== КЛАВИАТУРЫ =====
+def main_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🔍 Найти собеседника")],
+            [KeyboardButton(text="👤 Мой профиль"), KeyboardButton(text="❌ Остановить чат")],
+            [KeyboardButton(text="🚩 Пожаловаться")]
+        ],
+        resize_keyboard=True
+    )
+
+def gender_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👨 Парень", callback_data="gender_male")],
+        [InlineKeyboardButton(text="👩 Девушка", callback_data="gender_female")]
+    ])
+
+def report_reasons_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Спам / реклама", callback_data="report_spam")],
+        [InlineKeyboardButton(text="Оскорбления", callback_data="report_abuse")],
+        [InlineKeyboardButton(text="18+ контент", callback_data="report_nsfw")],
+        [InlineKeyboardButton(text="Другое", callback_data="report_other")]
+    ])
+
+# ===== ЛОГ ДЛЯ АДМИНА =====
+async def log_to_admin(text: str, photo_id: str = None):
+    try:
+        if photo_id:
+            await bot.send_photo(ADMIN_ID, photo_id, caption=f"📋 ЛОГ:\n{text}")
+        else:
+            await bot.send_message(ADMIN_ID, f"📋 ЛОГ:\n{text}")
+    except Exception as e:
+        logging.error(f"Не удалось отправить лог админу: {e}")
+
+# ===== ИСТОРИЯ =====
+def add_to_history(u1: int, u2: int, text: str):
+    key = tuple(sorted((u1, u2)))
+    if key not in chat_history:
+        chat_history[key] = deque(maxlen=10)
+    chat_history[key].append(text)
+
+# ===== РЕГИСТРАЦИЯ =====
+@dp.message(CommandStart())
+async def start(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+    if user_id in banned:
+        await message.answer("⛔ Ты заблокирован за нарушение правил.")
+        return
+    if user_id in users:
+        await message.answer("Ты уже зарегистрирован! Выбери действие:", reply_markup=main_menu())
+        return
+    await message.answer(
+        "👋 Добро пожаловать в анонимный чат!\n\n"
+        "⚠️ Администратор может просматривать сообщения для модерации.\n\n"
+        "Укажи свой пол:",
+        reply_markup=gender_kb()
+    )
+    await state.set_state(Reg.gender)
+
+@dp.callback_query(Reg.gender, F.data.startswith("gender_"))
+async def set_gender(callback: CallbackQuery, state: FSMContext):
+    gender = "Парень" if callback.data == "gender_male" else "Девушка"
+    await state.update_data(gender=gender)
+    await callback.message.edit_text("Отлично! Теперь напиши свой возраст (число от 14 до 99):")
+    await state.set_state(Reg.age)
+
+@dp.message(Reg.age)
+async def set_age(message: Message, state: FSMContext):
+    try:
+        age = int(message.text)
+        if age < 14 or age > 99:
+            raise ValueError
+    except ValueError:
+        await message.answer("Пожалуйста, введи корректный возраст (число от 14 до 99).")
+        return
+
+    data = await state.get_data()
+    user_id = message.from_user.id
+    users[user_id] = {"gender": data["gender"], "age": age}
+
+    await message.answer(
+        f"✅ Профиль готов!\nПол: {data['gender']}\nВозраст: {age}\n\nТеперь ищи собеседника!",
+        reply_markup=main_menu()
+    )
+    await state.clear()
+
+# ===== ПРОФИЛЬ =====
+@dp.message(F.text == "👤 Мой профиль")
+async def profile(message: Message):
+    user_id = message.from_user.id
+    if user_id not in users:
+        await message.answer("Сначала зарегистрируйся: /start")
+        return
+    p = users[user_id]
+    await message.answer(f"👤 Твой профиль:\nПол: {p['gender']}\nВозраст: {p['age']}")
+
+# ===== ПОИСК =====
+@dp.message(F.text == "🔍 Найти собеседника")
+async def search(message: Message):
+    user_id = message.from_user.id
+    if user_id in banned:
+        await message.answer("⛔ Ты заблокирован.")
+        return
+    if user_id not in users:
+        await message.answer("Сначала зарегистрируйся: /start")
+        return
+    if user_id in pairs:
+        await message.answer("⚠️ Ты уже в чате. Напиши «❌ Остановить чат», чтобы выйти.")
+        return
+    if user_id in waiting:
+        await message.answer("⏳ Ты уже в поиске. Подожди...")
+        return
+
+    if waiting:
+        partner = waiting.pop(0)
+        pairs[user_id] = partner
+        pairs[partner] = user_id
+
+        await bot.send_message(partner, "🎉 Собеседник найден! Можешь писать. Для выхода — «❌ Остановить чат».", reply_markup=main_menu())
+        await message.answer("🎉 Собеседник найден! Можешь писать. Для выхода — «❌ Остановить чат».", reply_markup=main_menu())
+        await log_to_admin(f"🔗 Новая пара: {user_id} <-> {partner}")
+    else:
+        waiting.append(user_id)
+        await message.answer("🔎 Ищем собеседника... Напиши «❌ Остановить чат», чтобы отменить.")
+
+# ===== ОСТАНОВКА =====
+@dp.message(F.text == "❌ Остановить чат")
+async def stop(message: Message):
+    user_id = message.from_user.id
+    if user_id in waiting:
+        waiting.remove(user_id)
+        await message.answer("❌ Поиск отменён.", reply_markup=main_menu())
+        return
+    if user_id in pairs:
+        partner = pairs.pop(user_id)
+        pairs.pop(partner, None)
+        key = tuple(sorted((user_id, partner)))
+        chat_history.pop(key, None)
+
+        await message.answer("❌ Ты вышел из чата.", reply_markup=main_menu())
+        try:
+            await bot.send_message(partner, "⚠️ Собеседник вышел из чата. Напиши «🔍 Найти собеседника», чтобы найти нового.", reply_markup=main_menu())
+        except:
+            pass
+        await log_to_admin(f"🔌 Разрыв пары: {user_id} <-> {partner}")
+    else:
+        await message.answer("Ты не в чате.", reply_markup=main_menu())
+
+# ===== ПЕРЕСЫЛКА ТЕКСТА =====
+@dp.message(F.text)
+async def relay_text(message: Message):
+    user_id = message.from_user.id
+    if user_id not in pairs:
+        await message.answer("⚠️ Ты не в чате. Напиши «🔍 Найти собеседника».")
+        return
+    partner = pairs[user_id]
+    await bot.send_message(partner, f"💬 Аноним:\n\n{message.text}")
+    await message.answer("✅ Отправлено!")
+    add_to_history(user_id, partner, f"{user_id}: {message.text}")
+    await log_to_admin(f"💬 {user_id} -> {partner}:\n{message.text}")
+
+# ===== ПЕРЕСЫЛКА ФОТО =====
+@dp.message(F.photo)
+async def relay_photo(message: Message):
+    user_id = message.from_user.id
+    if user_id not in pairs:
+        await message.answer("⚠️ Ты не в чате. Напиши «🔍 Найти собеседника».")
+        return
+    partner = pairs[user_id]
+    photo_id = message.photo[-1].file_id
+    caption = message.caption or ""
+    await bot.send_photo(partner, photo_id, caption=f"📸 Аноним:\n{caption}")
+    await message.answer("✅ Фото отправлено!")
+    add_to_history(user_id, partner, f"{user_id}: [ФОТО] {caption}")
+    await log_to_admin(f"📸 Фото {user_id} -> {partner}\nПодпись: {caption}", photo_id=photo_id)
+
+# ===== ЖАЛОБЫ =====
+@dp.message(F.text == "🚩 Пожаловаться")
+async def report_start(message: Message):
+    user_id = message.from_user.id
+    if user_id not in pairs:
+        await message.answer("Ты не в чате — жаловаться не на кого.")
+        return
+    await message.answer("Выбери причину жалобы:", reply_markup=report_reasons_kb())
+
+@dp.callback_query(F.data.startswith("report_"))
+async def report_send(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if user_id not in pairs:
+        await callback.answer("Ты уже не в чате.", show_alert=True)
+        return
+
+    partner = pairs[user_id]
+    reason_map = {
+        "report_spam": "Спам / реклама",
+        "report_abuse": "Оскорбления",
+        "report_nsfw": "18+ контент",
+        "report_other": "Другое"
+    }
+    reason = reason_map.get(callback.data, "Неизвестно")
+
+    key = tuple(sorted((user_id, partner)))
+    history = "\n".join(chat_history.get(key, [])) or "(история пуста)"
+
+    text = (
+        f"🚩 ЖАЛОБА\n"
+        f"От: {user_id}\n"
+        f"На: {partner}\n"
+        f"Причина: {reason}\n\n"
+        f"📜 Последние сообщения:\n{history}"
+    )
+    await log_to_admin(text)
+
+    pairs.pop(user_id, None)
+    pairs.pop(partner, None)
+    chat_history.pop(key, None)
+
+    await callback.message.edit_text("✅ Жалоба отправлена. Чат завершён.")
+    await bot.send_message(user_id, "Ты вышел из чата после жалобы.", reply_markup=main_menu())
+
+    try:
+        await bot.send_message(
+            partner,
+            "⚠️ Собеседник пожаловался на тебя. Чат завершён.\n"
+            "Если это повторится — тебя заблокируют.",
+            reply_markup=main_menu()
+        )
+    except:
+        pass
+
+# ===== ЗАПУСК =====
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
